@@ -867,6 +867,49 @@ class TestCustomBackendErrorHandling(TransactionTestCase):
 
         self.assertEqual(set(test_payload), set(alert_payload))
 
+    @patch("alerts.service_backends.base.BaseWebhookBackend.safe_post")
+    def test_custom_alert_message_sends_configured_header(self, mock_post):
+        self.config.config = json.dumps({
+            "webhook_url": "https://hooks.example.com/test",
+            "header_name": "Authorization",
+            "header_value": "Bearer alert-token",
+        })
+        self.config.save()
+        issue, _ = get_or_create_issue(project=self.project)
+
+        mock_response = Mock(status_code=200)
+        mock_response.raise_for_status.return_value = None
+        mock_post.return_value = mock_response
+
+        custom_backend_send_alert(issue.id, "New issue", "a", "NEW", self.config.id)
+
+        self.assertEqual(
+            mock_post.call_args.kwargs["headers"],
+            {"Content-Type": "application/json", "Authorization": "Bearer alert-token"},
+        )
+
+    @patch("alerts.service_backends.base.BaseWebhookBackend.safe_post")
+    def test_custom_http_error_masks_header_value(self, mock_post):
+        secret_header = "Bearer s3cr3t-auth-value"
+        self.config.config = json.dumps({
+            "webhook_url": "https://hooks.example.com/test",
+            "header_name": "Authorization",
+            "header_value": secret_header,
+        })
+        self.config.save()
+
+        mock_response = Mock(status_code=401, text=f"Rejected {secret_header}")
+        http_error = requests.HTTPError(f"401 Unauthorized with header {secret_header}")
+        http_error.response = mock_response
+        mock_response.raise_for_status.side_effect = http_error
+        mock_post.return_value = mock_response
+
+        custom_backend_send_test_message("Test project", "Test Custom", self.config.id)
+
+        self.config.refresh_from_db()
+        self.assertEqual(self.config.last_failure_error_message, f"401 Unauthorized with header {MASKED}")
+        self.assertEqual(self.config.last_failure_response_text, f"Rejected {MASKED}")
+
     def test_has_recent_failure_method(self):
         # Initially no failure
         self.assertFalse(self.config.has_recent_failure())
@@ -1317,6 +1360,42 @@ class TestWebhookConfigForms(TransactionTestCase):
         self.assertFalse(form.is_valid())
         self.assertIn("non-global IP address", form.errors["webhook_url"][0])
 
+    @patch("alerts.service_backends.webhook_security._resolve_ip_addresses")
+    def test_custom_form_accepts_header(self, mock_resolve):
+        mock_resolve.return_value = {"93.184.216.34"}
+
+        form = CustomBackendForm(data={
+            "webhook_url": "https://hooks.example.com/test",
+            "header_name": "Authorization",
+            "header_value": "Bearer token-123",
+        })
+
+        self.assertTrue(form.is_valid())
+        self.assertEqual(form.get_config()["header_value"], "Bearer token-123")
+
+    @patch("alerts.service_backends.webhook_security._resolve_ip_addresses")
+    def test_custom_form_rejects_invalid_headers(self, mock_resolve):
+        mock_resolve.return_value = {"93.184.216.34"}
+
+        for header_name, header_value, invalid_field in [
+            ("Bad Header", "value", "header_name"),
+            ("X-Test\r\nX-Injected", "value", "header_name"),
+            ("Host", "value", "header_name"),
+            ("content-type", "value", "header_name"),
+            ("Authorization", "Bearer\r\nX-Injected: yes", "header_value"),
+            ("Authorization", "Bearer café", "header_value"),
+            ("Authorization", "", "header_value"),
+            ("", "Bearer token-123", "header_name"),
+        ]:
+            with self.subTest(header_name=header_name, header_value=header_value):
+                form = CustomBackendForm(data={
+                    "webhook_url": "https://hooks.example.com/test",
+                    "header_name": header_name,
+                    "header_value": header_value,
+                })
+                self.assertFalse(form.is_valid())
+                self.assertEqual(list(form.errors), [invalid_field])
+
     def test_google_chat_form_rejects_blocked_target(self):
         form = GoogleChatConfigForm(data={"webhook_url": "http://10.0.0.42/hooks/test"})
 
@@ -1460,7 +1539,11 @@ class TestServiceBackendTaskArguments(TransactionTestCase):
         "discord": {"webhook_url": "https://discord.com/api/webhooks/1/s3cr3t"},
         "msteams": {"webhook_url": "https://example.logic.azure.com/workflows/1/triggers/manual?sig=s3cr3t"},
         "google_chat": {"webhook_url": "https://chat.googleapis.com/v1/spaces/1/messages?key=k&token=s3cr3t"},
-        "custom": {"webhook_url": "https://hooks.example.com/s3cr3t"},
+        "custom": {
+            "webhook_url": "https://hooks.example.com/s3cr3t",
+            "header_name": "Authorization",
+            "header_value": "Bearer s3cr3t",
+        },
         "telegram": {"bot_token": "123456:s3cr3t", "chat_id": "-1001234567890"},
     }
 

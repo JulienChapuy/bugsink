@@ -1,4 +1,5 @@
 import json
+import re
 
 import requests
 from django import forms
@@ -13,9 +14,23 @@ from snappea.decorators import shared_task
 from .base import BaseWebhookBackend, load_service_config
 from .webhook_security import validate_webhook_url
 
+MASKED = "[MASKED]"
+HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+RESERVED_HEADERS = {"accept-encoding", "connection", "content-length", "content-type", "host", "transfer-encoding"}
+
 
 class CustomBackendForm(forms.Form):
     webhook_url = forms.URLField(required=True, assume_scheme="https")
+    header_name = forms.CharField(
+        required=False,
+        strip=True,
+        help_text='Optional: HTTP header name (e.g. "Authorization" or "X-Webhook-Secret")',
+    )
+    header_value = forms.CharField(
+        required=False,
+        strip=True,
+        help_text='Optional: HTTP header value (e.g. "Bearer <token>" or "Basic <credentials>")',
+    )
 
     def __init__(self, *args, **kwargs):
         config = kwargs.pop("config", None)
@@ -23,10 +38,14 @@ class CustomBackendForm(forms.Form):
         super().__init__(*args, **kwargs)
         if config:
             self.fields["webhook_url"].initial = config.get("webhook_url", "")
+            self.fields["header_name"].initial = config.get("header_name", "")
+            self.fields["header_value"].initial = config.get("header_value", "")
 
     def get_config(self):
         return {
             "webhook_url": self.cleaned_data.get("webhook_url"),
+            "header_name": self.cleaned_data.get("header_name"),
+            "header_value": self.cleaned_data.get("header_value"),
         }
 
     def clean_webhook_url(self):
@@ -36,6 +55,39 @@ class CustomBackendForm(forms.Form):
         except ValueError as e:
             raise forms.ValidationError(str(e)) from e
         return webhook_url
+
+    def clean_header_name(self):
+        header_name = self.cleaned_data["header_name"]
+        if header_name and not HEADER_NAME_RE.fullmatch(header_name):
+            raise forms.ValidationError("Header name contains invalid characters.")
+        if header_name.lower() in RESERVED_HEADERS:
+            raise forms.ValidationError(f'Header "{header_name}" cannot be overridden.')
+        return header_name
+
+    def clean_header_value(self):
+        header_value = self.cleaned_data["header_value"]
+        if not (header_value.isascii() and header_value.isprintable()):
+            raise forms.ValidationError("Header value must contain only printable ASCII characters.")
+        return header_value
+
+    def clean(self):
+        cleaned_data = super().clean()
+        header_name = cleaned_data.get("header_name")
+        header_value = cleaned_data.get("header_value")
+
+        if header_name and not header_value and "header_value" not in self.errors:
+            self.add_error("header_value", "Header value is required when header name is set.")
+        elif header_value and not header_name and "header_name" not in self.errors:
+            self.add_error("header_name", "Header name is required when header value is set.")
+
+        return cleaned_data
+
+
+def _request_headers(config):
+    headers = {"Content-Type": "application/json"}
+    if config.get("header_name"):
+        headers[config["header_name"]] = config["header_value"]
+    return headers
 
 
 def _store_failure_info(service_config_id, settings_used, exception, response=None):
@@ -49,14 +101,23 @@ def _store_failure_info(service_config_id, settings_used, exception, response=No
             if json.loads(config.config) != settings_used:
                 return
 
+            error_message = str(exception)
+            header_value = settings_used.get("header_value")
+            if header_value:
+                error_message = error_message.replace(header_value, MASKED)
+
             config.last_failure_timestamp = timezone.now()
             config.last_failure_error_type = type(exception).__name__
-            config.last_failure_error_message = str(exception)
+            config.last_failure_error_message = error_message
 
             # Handle requests-specific errors
             if response is not None:
+                response_text = response.text
+                if header_value:
+                    response_text = response_text.replace(header_value, MASKED)
+
                 config.last_failure_status_code = response.status_code
-                config.last_failure_response_text = response.text[:2000]  # Limit response text size
+                config.last_failure_response_text = response_text[:2000]  # Limit response text size
 
                 # Check if response is JSON
                 try:
@@ -130,7 +191,7 @@ def custom_backend_send_test_message(project_name, display_name, service_config_
         result = CustomBackend.safe_post(
             webhook_url,
             data=json.dumps(data),
-            headers={"Content-Type": "application/json"},
+            headers=_request_headers(config),
         )
 
         result.raise_for_status()
@@ -171,7 +232,7 @@ def custom_backend_send_alert(
         result = CustomBackend.safe_post(
             webhook_url,
             data=json.dumps(data),
-            headers={"Content-Type": "application/json"},
+            headers=_request_headers(config),
         )
 
         result.raise_for_status()
